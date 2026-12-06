@@ -18,8 +18,11 @@ Cú pháp hỗ trợ:
   * Toán tử: + - * / % ^ (hoặc **), ngoặc ( ), dấu trừ đơn ngôi, ^ kết hợp phải (2^3^2 = 2^9)
   * Nhân ngầm: 2x, 3x^2, 2sin(x), x(x+1), (x+1)(x-1), 2pi, xsin(x)
   * Hàm: sin cos tan asin acos atan sinh cosh tanh exp ln log log10 log2 sqrt abs  (log = ln)
+  * Logarit cơ số bất kỳ: log(x, 3), log(x, 0.5) hoặc viết gọn logN(x) với N nguyên dương: log3(x), log5(x+1)
   * Hằng số: pi, e. Biến: x. Không phân biệt hoa/thường.
   * Số: 3, 2.5, 2,5 (dấu phẩy thập phân), .5, 1e-3, 2E5
+    Dấu phẩy nằm GIỮA HAI CHỮ SỐ là dấu thập phân (2,5 = 2.5), còn lại là dấu ngăn tham số:
+    log(x, 3) là log cơ số 3, nhưng log(2,5) = ln(2.5). Muốn log 2 cơ số 5 thì viết log(2, 5).
 """
 import ast
 import math
@@ -31,21 +34,30 @@ __all__ = ["parse_function"]
 
 MAX_LEN = 1000
 
+def _log(x, base=None):
+    """log(x) = ln x; log(x, b) = log cơ số b của x."""
+    if base is None:
+        return np.log(x)
+    return np.log(x) / np.log(base)
+
+
 FUNCS = {
     "sin": np.sin, "cos": np.cos, "tan": np.tan,
     "asin": np.arcsin, "acos": np.arccos, "atan": np.arctan,
     "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
-    "exp": np.exp, "log": np.log, "ln": np.log,
+    "exp": np.exp, "log": _log, "ln": np.log,
     "log10": np.log10, "log2": np.log2,
     "sqrt": np.sqrt, "abs": np.abs,
 }
 CONSTS = {"pi": math.pi, "e": math.e}
+TWO_ARG_FUNCS = {"log"}                                        # các hàm nhận 1 hoặc 2 tham số
+_LOG_N = re.compile(r"log([0-9]+)")                            # log3, log5, ... (log2, log10 đã có sẵn)
 _NAMES = sorted([*FUNCS, *CONSTS, "x"], key=len, reverse=True)   # khớp tên dài trước (log10 trước log)
 
 _TOKEN = re.compile(
     r"(?P<num>(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?)"
     r"|(?P<word>[a-z]+[0-9]*)"
-    r"|(?P<op>\*\*|[-+*/%^()])"
+    r"|(?P<op>\*\*|[-+*/%^(),])"
 )
 
 _ALLOWED_NODES = (
@@ -60,6 +72,11 @@ def _split_word(w):
         return []
     if w.isdigit():
         return [("num", w)]
+    m = _LOG_N.match(w)
+    if m and m.group() not in FUNCS:                           # log3(x) -> hàm log cơ số 3
+        rest = _split_word(w[m.end():])
+        if rest is not None:
+            return [("func", m.group())] + rest
     for name in _NAMES:
         if w.startswith(name):
             rest = _split_word(w[len(name):])
@@ -96,6 +113,8 @@ def _to_python(side):
         raise ValueError("Biểu thức trống")
     out, prev = [], None
     for i, (kind, val) in enumerate(tokens):
+        if val == "," and (prev is None or prev[1] in "(," or i + 1 == len(tokens) or tokens[i + 1][1] in "),"):
+            raise ValueError("Thiếu tham số quanh dấu ',' (ví dụ đúng: log(x, 3))")
         if kind == "func" and not (i + 1 < len(tokens) and tokens[i + 1][1] == "("):
             raise ValueError(f"Hàm '{val}' phải có ngoặc, ví dụ {val}(x)")
         starts_value = kind in ("num", "name", "func") or val == "("
@@ -113,18 +132,40 @@ class _ToFloat(ast.NodeTransformer):
         return ast.copy_location(ast.Constant(float(node.value)), node)
 
 
+def _is_func(name):
+    return name in FUNCS or _LOG_N.fullmatch(name) is not None
+
+
+def _log_n_funcs(code):
+    """Tạo hàm log cơ số N cho các tên logN xuất hiện trong biểu thức."""
+    out = {}
+    for name in code.co_names:
+        m = _LOG_N.fullmatch(name)
+        if m and name not in FUNCS:
+            base = float(m.group(1))
+            out[name] = lambda x, b=base: _log(x, b)
+    return out
+
+
 def _compile(expr):
     try:
         tree = ast.parse(expr, mode="eval")
     except (SyntaxError, RecursionError, MemoryError):
         raise ValueError("Sai cú pháp biểu thức (kiểm tra ngoặc và toán tử)")
     for node in ast.walk(tree):
+        if isinstance(node, ast.Tuple):
+            raise ValueError("Dấu ',' chỉ dùng trong log(x, cơ_số) hoặc số thập phân như 2,5")
         if not isinstance(node, _ALLOWED_NODES):
             raise ValueError(f"Cú pháp không được phép: {type(node).__name__}")
-        if isinstance(node, ast.Call) and not (
-                isinstance(node.func, ast.Name) and node.func.id in FUNCS and not node.keywords):
-            raise ValueError("Hàm không được hỗ trợ")
-        if isinstance(node, ast.Name) and node.id not in FUNCS and node.id not in CONSTS and node.id != "x":
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else None
+            if not (name and _is_func(name) and not node.keywords):
+                raise ValueError("Hàm không được hỗ trợ")
+            max_args = 2 if name in TWO_ARG_FUNCS else 1
+            if not 1 <= len(node.args) <= max_args:
+                hint = "log(x) hoặc log(x, cơ_số)" if max_args == 2 else f"{name}(x)"
+                raise ValueError(f"Hàm '{name}' nhận sai số tham số, viết dạng {hint}")
+        if isinstance(node, ast.Name) and not _is_func(node.id) and node.id not in CONSTS and node.id != "x":
             raise ValueError(f"Tên không hợp lệ: '{node.id}'")
     return compile(ast.fix_missing_locations(_ToFloat().visit(tree)), "<f(x)>", "eval")
 
@@ -135,7 +176,8 @@ def parse_function(text):
         raise ValueError("Đầu vào phải là chuỗi")
     if len(text) > MAX_LEN:
         raise ValueError(f"Biểu thức quá dài (tối đa {MAX_LEN} ký tự)")
-    s = (text.lower().replace(",", ".").replace("×", "*").replace("÷", "/").replace("−", "-"))
+    s = text.lower().replace("×", "*").replace("÷", "/").replace("−", "-")
+    s = re.sub(r"(?<=[0-9]),(?=[0-9])", ".", s)          # 2,5 -> 2.5; còn lại "," là dấu ngăn tham số
     if s.count("=") > 1:
         raise ValueError("Chỉ được có tối đa một dấu '='")
     if "=" in s:
@@ -145,7 +187,7 @@ def parse_function(text):
         expr = _to_python(s)
 
     code = _compile(expr)
-    env = {"__builtins__": {}, **FUNCS, **CONSTS}
+    env = {"__builtins__": {}, **FUNCS, **CONSTS, **_log_n_funcs(code)}
 
     def f(x):
         try:

@@ -109,6 +109,24 @@ class TestFunctions(Base):
         self.assertAlmostEqual(ev("log2(8)"), 3)
         self.assertAlmostEqual(ev("log10(x)", 100), 2)
 
+    def test_log_any_base(self):
+        self.assertAlmostEqual(ev("log(x, 3)", 9), 2)
+        self.assertAlmostEqual(ev("log(x,3)", 81), 4)
+        self.assertAlmostEqual(ev("log(x, 0.5)", 4), -2)
+        self.assertAlmostEqual(ev("log(2, 5)"), math.log(2) / math.log(5))
+        self.assertAlmostEqual(ev("log(x, 3) = 2", 9), 0)
+        self.assertAlmostEqual(ev("log3(x)", 27), 3)
+        self.assertAlmostEqual(ev("log5(x + 1) = 1", 4), 0)
+        self.assertAlmostEqual(ev("2log3(x)", 9), 4)            # nhân ngầm trước logN
+
+    def test_comma_between_digits_is_decimal(self):
+        self.assertAlmostEqual(ev("log(2,5)"), math.log(2.5))   # 2,5 là số thập phân
+        self.assertAlmostEqual(ev("log(x, 2,5)", 2.5), 1)       # cơ số 2.5
+
+    def test_log_bad_base_is_nan(self):
+        self.assertNan(ev("log(x, 1)", 5))                      # chia cho ln 1 = 0
+        self.assertNan(ev("log(x, -2)", 5))
+
     def test_sqrt_abs(self):
         self.assertAlmostEqual(ev("sqrt(16)"), 4)
         self.assertAlmostEqual(ev("abs(x)", -3), 3)
@@ -251,7 +269,15 @@ class TestInvalidInput(Base):
             self.assertBad(t)
 
     def test_function_without_parentheses(self):
-        for t in ("sin", "sin x", "sin+1", "2cos", "log10x"):
+        for t in ("sin", "sin x", "sin+1", "2cos", "log10x", "log3x"):
+            self.assertBad(t)
+
+    def test_wrong_argument_count(self):
+        for t in ("sin(x, 2)", "log(x, 2, 3)", "log()", "sqrt(x, 2)", "log3(x, 2)"):
+            self.assertBad(t)
+
+    def test_misplaced_comma(self):
+        for t in ("x, 3", "log(x,)", "log(, 3)", "log(x,,3)", ",x"):
             self.assertBad(t)
 
     def test_unknown_names(self):
