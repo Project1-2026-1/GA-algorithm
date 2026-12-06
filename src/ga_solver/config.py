@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+﻿from dataclasses import dataclass
 
 
 @dataclass
@@ -33,7 +33,7 @@ class GAConfig:
 
 @dataclass
 class SolverConfig:
-    n_subintervals: int = 20  // chia 20 khoảng 
+    n_subintervals: int = 20  # chia 20 khoảng 
     root_tolerance: float = 1e-6
     exclusion_radius: float = 1e-4
     min_width: float = 1e-3
