@@ -307,13 +307,19 @@ def _render_solver_tab(ga_cfg: GAConfig | None, solver_cfg: SolverConfig, bounds
             with st.spinner("Đang chạy giải thuật di truyền..."):
                 f = parse_function(expr)
                 res = find_roots(f, ga_cfg, solver_cfg)
-                st.session_state["last_payload"] = (f, ga_cfg, res)
+                st.session_state["last_payload"] = (f, ga_cfg, res, expr)
                 if res.runs:
                     st.session_state["conv_run_idx"] = int(np.argmin([r.best_error for r in res.runs]))
 
-    if st.session_state["last_payload"] is not None:
-        st.divider()
-        _render_results(*st.session_state["last_payload"])
+        payload = st.session_state["last_payload"]
+        if payload is not None:
+            st.divider()
+            f, cfg, res, solved_expr = payload
+            if solved_expr.strip() != expr.strip():  # không để kết quả cũ nằm dưới phương trình mới
+                st.info(f"Phương trình đã thay đổi. Bấm **Giải phương trình** để xem kết quả mới "
+                        f"(kết quả trước là của `{solved_expr}`).")
+            else:
+                _render_results(f, cfg, res)
 
 
 def _render_guide_tab() -> None:
