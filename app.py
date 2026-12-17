@@ -6,7 +6,6 @@ import math
 import sys
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -18,9 +17,19 @@ if str(SRC_DIR) not in sys.path:
 from ga_solver.config import GAConfig, SolverConfig
 from ga_solver.parser.expression import parse_function
 from ga_solver.solver import SolveResult, find_roots
-from ga_solver.visualization import plot_convergence, plot_function
+from ga_solver.visualization import PLOTLY_CONFIG, convergence_figure, function_figure
 
 DEFAULT_EXPR = "exp(-x) - sin(x)"
+
+# Tham số dừng sớm và solver: cố định, người dùng chỉ chỉnh tham số GA
+FIXED_TOLERANCE = 1e-8   # ngưỡng dừng GA
+FIXED_PATIENCE = 30      # số thế hệ liên tiếp không cải thiện thì dừng
+FIXED_SOLVER = dict(
+    n_subintervals=20,       # số khoảng con ban đầu
+    root_tolerance=1e-6,     # ngưỡng nhận nghiệm
+    exclusion_radius=1e-4,   # bán kính tách nghiệm
+    max_retries=3,           # số lần thử lại khi khoảng con có đổi dấu
+)
 
 # (nhãn, chuỗi chèn hoặc mã điều khiển, độ dịch con trỏ sau khi chèn)
 ZONE_NUM_KEYS = [
@@ -169,10 +178,10 @@ def _render_sidebar() -> tuple[GAConfig | None, SolverConfig, str | None]:
             st.error(bounds_err)
 
         st.divider()
-        pop_size = int(_slider_input("Kích thước quần thể (pop_size)", "pop_size", 20, 500, 100, 10))
-        generations = int(_slider_input("Số thế hệ tối đa (generations)", "generations", 50, 1000, 200, 25))
-        crossover_rate = float(_slider_input("Xác suất lai ghép (crossover)", "crossover_rate", 0.0, 1.0, 0.9, 0.05, "%.2f"))
-        mutation_rate = float(_slider_input("Xác suất đột biến (mutation)", "mutation_rate", 0.0, 1.0, 0.2, 0.05, "%.2f"))
+        pop_size = int(_slider_input("Kích thước quần thể (pop_size)", "pop_size", 20, 200, 100, 10))
+        generations = int(_slider_input("Số thế hệ tối đa (generations)", "generations", 50, 200, 100, 25))
+        crossover_rate = float(_slider_input("Xác suất lai ghép (crossover)", "crossover_rate", 0.7, 0.95, 0.8, 0.05, "%.2f"))
+        mutation_rate = float(_slider_input("Xác suất đột biến (mutation)", "mutation_rate", 0.1, 0.25, 0.15, 0.01, "%.2f"))
         mutation_scale = float(_slider_input("Biên độ đột biến", "mutation_scale", 0.001, 0.1, 0.01, 0.001, "%.3f"))
         tournament_k = int(_slider_input("Tournament k", "tournament_k", 2, 10, 3, 1))
         elite_size = int(_slider_input("Elitism", "elite_size", 0, 10, 2, 1))
@@ -180,15 +189,13 @@ def _render_sidebar() -> tuple[GAConfig | None, SolverConfig, str | None]:
         use_seed = st.checkbox("Cố định seed ngẫu nhiên", value=True)
         seed = int(st.number_input("Seed", 0, 999999, 42, 1)) if use_seed else None
 
-        with st.expander("Tham số nâng cao (Dừng sớm & Solver)"):
-            tol = float(_slider_input("Ngưỡng dừng GA", "tol", default=1e-8, options=[1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10]))
-            patience = int(_slider_input("Patience", "patience", 10, 200, 50, 5))
-            n_sub = int(_slider_input("Số khoảng con ban đầu", "n_sub", 1, 100, 20, 1))
-            root_tol = float(_slider_input("Ngưỡng nhận nghiệm", "root_tol", default=1e-6, options=[1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8]))
-            excl = float(_slider_input("Bán kính tách nghiệm", "excl", default=1e-4, options=[1e-2, 1e-3, 1e-4, 1e-5]))
-            retries = int(_slider_input("Số lần thử lại khi đổi dấu", "retries", 0, 10, 3, 1))
+        st.caption(
+            f"Cố định (không chỉnh): ngưỡng dừng GA {FIXED_TOLERANCE:.0e}, patience {FIXED_PATIENCE}, "
+            f"{FIXED_SOLVER['n_subintervals']} khoảng con, ngưỡng nhận nghiệm {FIXED_SOLVER['root_tolerance']:.0e}, "
+            f"bán kính tách {FIXED_SOLVER['exclusion_radius']:.0e}, thử lại {FIXED_SOLVER['max_retries']} lần khi đổi dấu."
+        )
 
-    solver_cfg = SolverConfig(n_subintervals=n_sub, root_tolerance=root_tol, exclusion_radius=excl, max_retries=retries)
+    solver_cfg = SolverConfig(**FIXED_SOLVER)
     if bounds_err:
         return None, solver_cfg, bounds_err
 
@@ -196,7 +203,7 @@ def _render_sidebar() -> tuple[GAConfig | None, SolverConfig, str | None]:
         pop_size=pop_size, generations=generations, crossover_rate=crossover_rate,
         mutation_rate=mutation_rate, mutation_scale=mutation_scale, tournament_k=tournament_k,
         elite_size=elite_size, lower_bound=float(x_min), upper_bound=float(x_max),
-        tolerance=tol, patience=patience, seed=seed,
+        tolerance=FIXED_TOLERANCE, patience=FIXED_PATIENCE, seed=seed,
     )
     return ga_cfg, solver_cfg, None
 
@@ -234,23 +241,12 @@ def _render_results(f, ga_cfg: GAConfig, result: SolveResult) -> None:
     else:
         st.warning("Không tìm thấy nghiệm thực thỏa mãn ngưỡng sai số trong khoảng đã chọn.")
 
+    st.caption("Kéo chuột để phóng to một vùng, lăn chuột để zoom, nháy đúp để về khung ban đầu.")
     c_plot, c_conv = st.columns(2, gap="medium")
     with c_plot: #vẽ đồ thị fx và các nghiệm màu đỏ, tự đồng scale nếu có tiệm cận đứng
         pop = result.runs[0].final_population if len(result.runs) == 1 else None
-        fig = plot_function(f, ga_cfg.lower_bound, ga_cfg.upper_bound, roots=result.root_values or None, population=pop)
-        ax = fig.axes[0]
-        if ax.lines:
-            y = np.asarray(ax.lines[0].get_ydata(), dtype=float)
-            fin = y[np.isfinite(y)]
-            if fin.size >= 20:
-                q05, q95 = np.percentile(fin, [5, 95])
-                rspan = max(float(q95 - q05), 1.0)
-                if float(fin.max() - fin.min()) > 25.0 * rspan and float(fin.max() - fin.min()) > 100.0:
-                    ax.set_ylim(min(float(q05) - 0.25 * rspan, -1.0), max(float(q95) + 0.25 * rspan, 1.0))
-        ax.set_title(f"Đồ thị f(x) trên [{ga_cfg.lower_bound:g}, {ga_cfg.upper_bound:g}]")
-        fig.tight_layout()
-        st.pyplot(fig, width="stretch")
-        plt.close(fig)
+        fig = function_figure(f, ga_cfg.lower_bound, ga_cfg.upper_bound, roots=result.root_values or None, population=pop)
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
     with c_conv: #vẽ quá trình hội tụ cho từng khoảng chia, mặc định hiển thị lần có error bé nhất
         if result.runs:
@@ -259,10 +255,9 @@ def _render_results(f, ga_cfg: GAConfig, result: SolveResult) -> None:
             if not (0 <= idx < len(result.runs)):
                 idx = default_idx
                 st.session_state["conv_run_idx"] = idx
-            fig_c = plot_convergence(result.runs[idx])
-            fig_c.tight_layout()
-            st.pyplot(fig_c, width="stretch")
-            plt.close(fig_c)
+            a, b = result.intervals[idx]
+            fig_c = convergence_figure(result.runs[idx], title=f"Quá trình hội tụ – khoảng [{a:.3g}, {b:.3g}]")
+            st.plotly_chart(fig_c, width="stretch", config=PLOTLY_CONFIG)
             if len(result.runs) > 1:
                 st.selectbox(
                     "Khoảng con xem hội tụ", range(len(result.runs)), key="conv_run_idx",
@@ -307,19 +302,22 @@ def _render_solver_tab(ga_cfg: GAConfig | None, solver_cfg: SolverConfig, bounds
             with st.spinner("Đang chạy giải thuật di truyền..."):
                 f = parse_function(expr)
                 res = find_roots(f, ga_cfg, solver_cfg)
-                st.session_state["last_payload"] = (f, ga_cfg, res, expr)
+                st.session_state["last_payload"] = (f, ga_cfg, solver_cfg, res, expr)
                 if res.runs:
                     st.session_state["conv_run_idx"] = int(np.argmin([r.best_error for r in res.runs]))
 
-        payload = st.session_state["last_payload"]
-        if payload is not None:
-            st.divider()
-            f, cfg, res, solved_expr = payload
-            if solved_expr.strip() != expr.strip():  # không để kết quả cũ nằm dưới phương trình mới
-                st.info(f"Phương trình đã thay đổi. Bấm **Giải phương trình** để xem kết quả mới "
-                        f"(kết quả trước là của `{solved_expr}`).")
-            else:
-                _render_results(f, cfg, res)
+    payload = st.session_state["last_payload"]
+    if payload is not None:
+        st.divider()
+        f, cfg, solved_solver_cfg, res, solved_expr = payload
+        if solved_expr.strip() != expr.strip():  # không để kết quả cũ nằm dưới phương trình mới
+            st.info(f"Phương trình đã thay đổi. Bấm **Giải phương trình** để xem kết quả mới "
+                    f"(kết quả trước là của `{solved_expr}`).")
+        elif cfg != ga_cfg or solved_solver_cfg != solver_cfg:  # tham số/khoảng đổi: kết quả cũ hết hiệu lực
+            st.info("Tham số GA hoặc khoảng [x min, x max] đã thay đổi. "
+                    "Bấm **Giải phương trình** để chạy lại GA với tham số mới.")
+        else:
+            _render_results(f, cfg, res)
 
 
 def _render_guide_tab() -> None:
@@ -347,7 +345,7 @@ Hệ thống tìm **nghiệm thực** của phương trình một ẩn $f(x) = 0
 
 ### 3. Hướng dẫn sử dụng & giới hạn
 1. Nhập trực tiếp bằng **bàn phím máy** hoặc bấm **bàn phím ảo** (nút `⌫` xoá 1 ký tự, `AC` xoá tất cả, `←`/`→` di chuyển con trỏ); bấm **Giải phương trình**.
-2. Điều chỉnh `x min`, `x max` và các tham số GA ở **Sidebar** bên trái. Nếu hàm dao động dày hoặc có nhiều nghiệm, tăng `pop_size` hoặc `Số khoảng con ban đầu`.
+2. Điều chỉnh `x min`, `x max` và các tham số GA ở **Sidebar** bên trái. Nếu GA bỏ sót nghiệm, tăng `pop_size` hoặc `Số thế hệ tối đa`.
 3. **Giới hạn**: Chỉ tìm nghiệm thực trong $[x_{\\min}, x_{\\max}]$; hai nghiệm cách nhau dưới `exclusion_radius` ($10^{-4}$) sẽ được gộp thành một.
         """
     )
