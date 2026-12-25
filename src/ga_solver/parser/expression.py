@@ -12,7 +12,8 @@ Quy ước:
     thì giá trị đó là nan (kiểm tra bằng math.isnan / np.isnan), không ném lỗi. inf cũng được đổi thành nan.
   * Chuỗi nhập sai (cú pháp, tên lạ, ký tự lạ) thì parse_function ném ValueError với thông báo tiếng Việt.
   * Nếu chuỗi có dấu '=' thì hiểu là phương trình và f(x) = VT - VP.
-  * Không dùng eval trên chuỗi thô: chuỗi được tách token, kiểm tra danh sách trắng rồi mới biên dịch.
+  * Tự phân tích cú pháp bằng đệ quy xuống (Recursive Descent) dựng cây biểu thức và tự đánh giá,
+    hoàn toàn không dùng eval, compile hay ast của Python.
 
 Cú pháp hỗ trợ:
   * Toán tử: + - * / % ^ (hoặc **), ngoặc ( ), dấu trừ đơn ngôi, ^ kết hợp phải (2^3^2 = 2^9)
@@ -24,15 +25,18 @@ Cú pháp hỗ trợ:
     Dấu phẩy nằm GIỮA HAI CHỮ SỐ là dấu thập phân (2,5 = 2.5), còn lại là dấu ngăn tham số:
     log(x, 3) là log cơ số 3, nhưng log(2,5) = ln(2.5). Muốn log 2 cơ số 5 thì viết log(2, 5).
 """
-import ast
+from dataclasses import dataclass
 import math
 import re
+from typing import Callable
 
 import numpy as np
 
 __all__ = ["parse_function"]
 
 MAX_LEN = 1000
+MAX_DEPTH = 100
+
 
 def _log(x, base=None):
     """log(x) = ln x; log(x, b) = log cơ số b của x."""
@@ -41,7 +45,7 @@ def _log(x, base=None):
     return np.log(x) / np.log(base)
 
 
-FUNCS = {
+FUNCS: dict[str, Callable] = {
     "sin": np.sin, "cos": np.cos, "tan": np.tan,
     "asin": np.arcsin, "acos": np.arccos, "atan": np.arctan,
     "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
@@ -60,13 +64,44 @@ _TOKEN = re.compile(
     r"|(?P<op>\*\*|[-+*/%^(),])"
 )
 
-_ALLOWED_NODES = (
-    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Constant, ast.Load,
-    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.USub, ast.UAdd,
-)
+
+# ------------------------------------------------------------------ Cây biểu thức tự định nghĩa
+
+@dataclass(frozen=True, slots=True)
+class Num:
+    value: float
 
 
-def _split_word(w):
+@dataclass(frozen=True, slots=True)
+class Var:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Unary:
+    op: str
+    operand: "Node"
+
+
+@dataclass(frozen=True, slots=True)
+class BinOp:
+    op: str
+    left: "Node"
+    right: "Node"
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    func: Callable
+    args: tuple["Node", ...]
+
+
+Node = Num | Var | Unary | BinOp | Call
+
+
+# ------------------------------------------------------------------ Tách token & chèn nhân ngầm
+
+def _split_word(w: str):
     """Tách 'xsin' -> [x, sin], 'x2' -> [x, 2], 'log10' -> [log10]. Trả về None nếu có phần không nhận ra."""
     if not w:
         return []
@@ -85,7 +120,7 @@ def _split_word(w):
     return None
 
 
-def _tokenize(s):
+def _tokenize(s: str) -> list[tuple[str, str]]:
     tokens, pos = [], 0
     while pos < len(s):
         if s[pos].isspace():
@@ -102,75 +137,208 @@ def _tokenize(s):
                                  f"(chỉ dùng x, pi, e và các hàm: {', '.join(sorted(FUNCS))})")
             tokens += parts
         else:
-            tokens.append((m.lastgroup, m.group()))
+            val = "^" if m.group() == "**" else m.group()
+            tokens.append((m.lastgroup, val))
     return tokens
 
 
-def _to_python(side):
-    """Chuỗi một vế -> chuỗi biểu thức Python (đã thêm dấu nhân ngầm, ^ -> **)."""
-    tokens = _tokenize(side)
+def _insert_implicit_mul(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Chèn toán tử '*' cho phép nhân ngầm (2x, 2sin(x), (x+1)(x-1)...) và kiểm tra ngoặc sau hàm."""
     if not tokens:
         raise ValueError("Biểu thức trống")
     out, prev = [], None
     for i, (kind, val) in enumerate(tokens):
-        if val == "," and (prev is None or prev[1] in "(," or i + 1 == len(tokens) or tokens[i + 1][1] in "),"):
-            raise ValueError("Thiếu tham số quanh dấu ',' (ví dụ đúng: log(x, 3))")
-        if kind == "func" and not (i + 1 < len(tokens) and tokens[i + 1][1] == "("):
+        if kind == "func" and not (i + 1 < len(tokens) and tokens[i + 1] == ("op", "(")):
             raise ValueError(f"Hàm '{val}' phải có ngoặc, ví dụ {val}(x)")
         starts_value = kind in ("num", "name", "func") or val == "("
         ends_value = prev is not None and (prev[0] in ("num", "name") or prev[1] == ")")
         if ends_value and starts_value:
-            out.append("*")                          # nhân ngầm
-        out.append("**" if val == "^" else val)
+            out.append(("op", "*"))
+        out.append((kind, val))
         prev = (kind, val)
-    return "".join(out)
-
-
-class _ToFloat(ast.NodeTransformer):
-    """Đổi mọi hằng số thành float để 9^9^9 không tạo số nguyên khổng lồ làm treo máy."""
-    def visit_Constant(self, node):
-        return ast.copy_location(ast.Constant(float(node.value)), node)
-
-
-def _is_func(name):
-    return name in FUNCS or _LOG_N.fullmatch(name) is not None
-
-
-def _log_n_funcs(code):
-    """Tạo hàm log cơ số N cho các tên logN xuất hiện trong biểu thức."""
-    out = {}
-    for name in code.co_names:
-        m = _LOG_N.fullmatch(name)
-        if m and name not in FUNCS:
-            base = float(m.group(1))
-            out[name] = lambda x, b=base: _log(x, b)
     return out
 
 
-def _compile(expr):
-    try:
-        tree = ast.parse(expr, mode="eval")
-    except (SyntaxError, RecursionError, MemoryError):
+def _resolve_func(name: str) -> Callable:
+    """Ánh xạ tên hàm (kể cả logN) sang hàm tính toán tương ứng."""
+    if name in FUNCS:
+        return FUNCS[name]
+    m = _LOG_N.fullmatch(name)
+    if m:
+        base = float(m.group(1))
+        return lambda x, b=base: _log(x, b)
+    raise ValueError(f"Hàm không được hỗ trợ: '{name}'")
+
+
+# ------------------------------------------------------------------ Phân tích cú pháp đệ quy xuống
+
+class _Parser:
+    """Phân tích danh sách token thành cây biểu thức theo đúng thứ tự ưu tiên toán học:
+        expr    := term (('+' | '-') term)*
+        term    := unary (('*' | '/' | '%') unary)*
+        unary   := ('+' | '-') unary | power
+        power   := primary ('^' unary)?          (kết hợp phải: 2^3^2 = 2^(3^2))
+        primary := num | x | pi | e | '(' expr ')' | func '(' expr (',' expr)* ')'
+    """
+
+    def __init__(self, tokens: list[tuple[str, str]]):
+        self.tokens = tokens
+        self.pos = 0
+        self.depth = 0
+
+    def _peek(self) -> tuple[str, str] | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _consume(self) -> tuple[str, str]:
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def parse(self) -> Node:
+        node = self._expr()
+        extra = self._peek()
+        if extra is not None:
+            if extra == ("op", ","):
+                raise ValueError("Dấu ',' chỉ dùng trong log(x, cơ_số) hoặc số thập phân như 2,5")
+            raise ValueError("Sai cú pháp biểu thức (kiểm tra ngoặc và toán tử)")
+        return node
+
+    def _expr(self) -> Node:
+        node = self._term()
+        while (tok := self._peek()) is not None and tok[0] == "op" and tok[1] in ("+", "-"):
+            op = self._consume()[1]
+            node = BinOp(op, node, self._term())
+        return node
+
+    def _term(self) -> Node:
+        node = self._unary()
+        while (tok := self._peek()) is not None and tok[0] == "op" and tok[1] in ("*", "/", "%"):
+            op = self._consume()[1]
+            node = BinOp(op, node, self._unary())
+        return node
+
+    def _unary(self) -> Node:
+        neg = False
+        while (tok := self._peek()) is not None and tok[0] == "op" and tok[1] in ("+", "-"):
+            if self._consume()[1] == "-":
+                neg = not neg
+        node = self._power()
+        return Unary("-", node) if neg else node
+
+    def _power(self) -> Node:
+        base = self._primary()
+        if self._peek() == ("op", "^"):
+            self._consume()
+            return BinOp("^", base, self._unary())
+        return base
+
+    def _primary(self) -> Node:
+        tok = self._peek()
+        if tok is None:
+            raise ValueError("Sai cú pháp biểu thức (kiểm tra ngoặc và toán tử)")
+        kind, val = tok
+
+        if kind == "num":
+            self._consume()
+            return Num(float(val))
+
+        if kind == "name":
+            self._consume()
+            return Var() if val == "x" else Num(CONSTS[val])
+
+        if kind == "func":
+            return self._call()
+
+        if (kind, val) == ("op", "("):
+            self._consume()
+            self.depth += 1
+            if self.depth > MAX_DEPTH:
+                raise ValueError("Biểu thức lồng ngoặc quá sâu")
+            if self._peek() == ("op", ")"):
+                raise ValueError("Biểu thức trống trong cặp ngoặc '()'")
+            node = self._expr()
+            if self._peek() != ("op", ")"):
+                raise ValueError("Thiếu dấu đóng ngoặc ')'")
+            self._consume()
+            self.depth -= 1
+            return node
+
+        if (kind, val) == ("op", ","):
+            raise ValueError("Thiếu tham số quanh dấu ',' (ví dụ đúng: log(x, 3))")
         raise ValueError("Sai cú pháp biểu thức (kiểm tra ngoặc và toán tử)")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Tuple):
-            raise ValueError("Dấu ',' chỉ dùng trong log(x, cơ_số) hoặc số thập phân như 2,5")
-        if not isinstance(node, _ALLOWED_NODES):
-            raise ValueError(f"Cú pháp không được phép: {type(node).__name__}")
-        if isinstance(node, ast.Call):
-            name = node.func.id if isinstance(node.func, ast.Name) else None
-            if not (name and _is_func(name) and not node.keywords):
-                raise ValueError("Hàm không được hỗ trợ")
-            max_args = 2 if name in TWO_ARG_FUNCS else 1
-            if not 1 <= len(node.args) <= max_args:
-                hint = "log(x) hoặc log(x, cơ_số)" if max_args == 2 else f"{name}(x)"
-                raise ValueError(f"Hàm '{name}' nhận sai số tham số, viết dạng {hint}")
-        if isinstance(node, ast.Name) and not _is_func(node.id) and node.id not in CONSTS and node.id != "x":
-            raise ValueError(f"Tên không hợp lệ: '{node.id}'")
-    return compile(ast.fix_missing_locations(_ToFloat().visit(tree)), "<f(x)>", "eval")
+
+    def _call(self) -> Node:
+        name = self._consume()[1]
+        if self._peek() != ("op", "("):
+            raise ValueError(f"Hàm '{name}' phải có ngoặc, ví dụ {name}(x)")
+        self._consume()
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            raise ValueError("Biểu thức lồng ngoặc quá sâu")
+
+        args: list[Node] = []
+        if self._peek() != ("op", ")"):
+            args.append(self._expr())
+            while self._peek() == ("op", ","):
+                self._consume()
+                if self._peek() in (None, ("op", ")"), ("op", ",")):
+                    raise ValueError("Thiếu tham số quanh dấu ',' (ví dụ đúng: log(x, 3))")
+                args.append(self._expr())
+
+        if self._peek() != ("op", ")"):
+            raise ValueError("Thiếu dấu đóng ngoặc ')'")
+        self._consume()
+        self.depth -= 1
+
+        max_args = 2 if name in TWO_ARG_FUNCS else 1
+        if not 1 <= len(args) <= max_args:
+            hint = "log(x) hoặc log(x, cơ_số)" if max_args == 2 else f"{name}(x)"
+            raise ValueError(f"Hàm '{name}' nhận sai số tham số, viết dạng {hint}")
+
+        return Call(_resolve_func(name), tuple(args))
 
 
-def parse_function(text):
+def _parse_side(side: str) -> Node:
+    tokens = _insert_implicit_mul(_tokenize(side))
+    try:
+        return _Parser(tokens).parse()
+    except RecursionError:
+        raise ValueError("Biểu thức lồng quá sâu")
+
+
+# ------------------------------------------------------------------ Tự tính giá trị cây biểu thức
+
+def _eval_node(node: Node, x):
+    """Duyệt cây biểu thức và thay trực tiếp x (số hoặc mảng numpy) vào tính toán."""
+    if isinstance(node, Num):
+        return node.value
+    if isinstance(node, Var):
+        return x
+    if isinstance(node, Unary):
+        val = _eval_node(node.operand, x)
+        return -val if node.op == "-" else val
+    if isinstance(node, BinOp):
+        a = _eval_node(node.left, x)
+        b = _eval_node(node.right, x)
+        op = node.op
+        if op == "+":
+            return a + b
+        if op == "-":
+            return a - b
+        if op == "*":
+            return a * b
+        if op == "/":
+            return a / b
+        if op == "%":
+            return a % b
+        if op == "^":
+            return a ** b
+    if isinstance(node, Call):
+        return node.func(*(_eval_node(arg, x) for arg in node.args))
+    raise ValueError("Nút biểu thức không hợp lệ")
+
+
+def parse_function(text: str):
     """Chuỗi -> hàm f(x) trả về float (nan nếu không xác định tại x). Ném ValueError nếu chuỗi sai."""
     if not isinstance(text, str):
         raise ValueError("Đầu vào phải là chuỗi")
@@ -182,12 +350,9 @@ def parse_function(text):
         raise ValueError("Chỉ được có tối đa một dấu '='")
     if "=" in s:
         left, right = s.split("=")
-        expr = f"({_to_python(left)})-({_to_python(right)})"
+        tree: Node = BinOp("-", _parse_side(left), _parse_side(right))
     else:
-        expr = _to_python(s)
-
-    code = _compile(expr)
-    env = {"__builtins__": {}, **FUNCS, **CONSTS, **_log_n_funcs(code)}
+        tree = _parse_side(s)
 
     def f(x):
         try:
@@ -197,8 +362,8 @@ def parse_function(text):
         scalar = arr.ndim == 0
         try:
             with np.errstate(all="ignore"):               # chia 0, log(-1)... -> nan/inf, không ném lỗi
-                v = eval(code, env, {"x": arr[()] if scalar else arr})
-            if isinstance(v, complex):
+                v = _eval_node(tree, arr[()] if scalar else arr)
+            if np.iscomplexobj(v):
                 raise ValueError
             out = np.broadcast_to(np.asarray(v, dtype=float), arr.shape).copy()
         except (ValueError, ZeroDivisionError, OverflowError, TypeError, RecursionError):
