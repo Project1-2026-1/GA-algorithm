@@ -72,6 +72,8 @@ def _init_state() -> None:
         "last_payload": None,
         "x_min": -10.0,
         "x_max": 10.0,
+        "eval_expr": DEFAULT_EXPR,
+        "eval_x": "0",
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
@@ -320,6 +322,66 @@ def _render_solver_tab(ga_cfg: GAConfig | None, solver_cfg: SolverConfig, bounds
             _render_results(f, cfg, res)
 
 
+def _parse_x_value(text: str) -> float:
+    """Đọc ô giá trị x bằng parser: nhận số (2.5, 2,5, -1e-3) hoặc biểu thức hằng (pi/2, sqrt(2), e^2)."""
+    if "=" in text:
+        raise ValueError("Ô giá trị x không được chứa dấu '='.")
+    try:
+        g = parse_function(text)
+    except ValueError as e:
+        raise ValueError(f"Giá trị x không hợp lệ: {e}") from None
+    v0, v1 = g(0.0), g(1.0)
+    if not (v0 == v1 or (math.isnan(v0) and math.isnan(v1))):  # giá trị đổi theo x -> có chứa biến x
+        raise ValueError("Ô giá trị x chỉ nhận số hoặc biểu thức hằng (VD: 2.5, pi/2, sqrt(2)), không chứa biến x.")
+    if math.isnan(v0):
+        raise ValueError("Giá trị x không xác định.")
+    return v0
+
+
+def _fmt_value(v: float) -> str:
+    return "Không xác định" if math.isnan(v) else f"{v:.10g}"
+
+
+def _render_eval_tab() -> None:
+    st.caption("Nhập biểu thức và giá trị x, hệ thống dùng bộ phân tích biểu thức để tính f(x). Nhấn Enter để tính.")
+    c_expr, c_x = st.columns([3.0, 1.2], gap="small")
+    expr = c_expr.text_input("Biểu thức f(x)", key="eval_expr", placeholder="VD: 2x^2 + sin(x) hoặc ln(x) + x = 2")
+    x_text = c_x.text_input("Giá trị x", key="eval_x", placeholder="VD: 2.5, -1, pi/2")
+
+    if not expr.strip() or not x_text.strip():
+        st.info("Nhập đủ biểu thức và giá trị x để tính f(x).")
+        return
+    try:
+        f = parse_function(expr)
+    except ValueError as e:
+        st.error(f"Lỗi cú pháp biểu thức: {e}")
+        return
+    try:
+        x = _parse_x_value(x_text)
+    except ValueError as e:
+        st.error(str(e))
+        return
+
+    fx = f(x)
+    is_equation = "=" in expr
+    c1, c2 = st.columns(2)
+    c1.metric("x", f"{x:.10g}")
+    c2.metric("f(x) = VT − VP" if is_equation else "f(x)", _fmt_value(fx))
+    if is_equation:  # phương trình VT = VP: hiện thêm giá trị từng vế
+        left, right = expr.split("=")
+        c3, c4 = st.columns(2)
+        c3.metric("Vế trái VT(x)", _fmt_value(parse_function(left)(x)))
+        c4.metric("Vế phải VP(x)", _fmt_value(parse_function(right)(x)))
+
+    tol = FIXED_SOLVER["root_tolerance"]
+    if math.isnan(fx):
+        st.warning(f"f(x) không xác định tại x = {x:.10g}.")
+    elif abs(fx) < tol:
+        st.success(f"x = {x:.10g} được coi là nghiệm: |f(x)| = {abs(fx):.3e} < {tol:.0e} (ngưỡng nhận nghiệm của bộ giải).")
+    else:
+        st.caption(f"|f(x)| = {abs(fx):.6e}")
+
+
 def _render_guide_tab() -> None:
     st.markdown(
         """
@@ -346,7 +408,8 @@ Hệ thống tìm **nghiệm thực** của phương trình một ẩn $f(x) = 0
 ### 3. Hướng dẫn sử dụng & giới hạn
 1. Nhập trực tiếp bằng **bàn phím máy** hoặc bấm **bàn phím ảo** (nút `⌫` xoá 1 ký tự, `AC` xoá tất cả, `←`/`→` di chuyển con trỏ); bấm **Giải phương trình**.
 2. Điều chỉnh `x min`, `x max` và các tham số GA ở **Sidebar** bên trái. Nếu GA bỏ sót nghiệm, tăng `pop_size` hoặc `Số thế hệ tối đa`.
-3. **Giới hạn**: Chỉ tìm nghiệm thực trong $[x_{\\min}, x_{\\max}]$; hai nghiệm cách nhau dưới `exclusion_radius` ($10^{-4}$) sẽ được gộp thành một.
+3. Tab **Tính giá trị f(x)**: nhập biểu thức và giá trị `x` (số như `2.5`, `2,5` hoặc biểu thức hằng như `pi/2`, `sqrt(2)`) để tính $f(x)$, dùng để kiểm tra lại một nghiệm.
+4. **Giới hạn**: Chỉ tìm nghiệm thực trong $[x_{\\min}, x_{\\max}]$; hai nghiệm cách nhau dưới `exclusion_radius` ($10^{-4}$) sẽ được gộp thành một.
         """
     )
 
@@ -360,9 +423,11 @@ def main() -> None:
     st.title("Giải phương trình bằng Giải thuật Di truyền")
     st.markdown('<p class="app-subtitle">Tìm nghiệm thực phương trình một ẩn f(x) = 0 trên khoảng [x_min, x_max].</p>', unsafe_allow_html=True)
 
-    tab_solve, tab_guide = st.tabs(["Giải phương trình", "Hướng dẫn sử dụng"])
+    tab_solve, tab_eval, tab_guide = st.tabs(["Giải phương trình", "Tính giá trị f(x)", "Hướng dẫn sử dụng"])
     with tab_solve:
         _render_solver_tab(ga_cfg, solver_cfg, bounds_err)
+    with tab_eval:
+        _render_eval_tab()
     with tab_guide:
         _render_guide_tab()
 
